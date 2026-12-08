@@ -67,7 +67,7 @@ export function RegularizeSubscriptionGate() {
       .then((result) => {
         if (cancelled) return;
         setStatus(result);
-        if (result.needed && !wasDismissed()) setOpen(true);
+        if (result.needed && result.kind === "lapsed" && !wasDismissed()) setOpen(true);
       })
       .catch(() => {
         // nunca travar o app por causa do aviso de cobrança
@@ -88,6 +88,30 @@ export function RegularizeSubscriptionGate() {
   if (!status?.needed) return null;
 
   const label = PRICE_LABELS[status.priceId] ?? { plan: "atual", amount: "" };
+
+  if (status.kind === "renewal") {
+    const until = status.periodEnd
+      ? new Date(status.periodEnd).toLocaleDateString("pt-BR")
+      : null;
+    return (
+      <div className="ck-r-flat-sm mx-4 mt-4 flex flex-col gap-3 border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950 sm:mx-6 sm:flex-row sm:items-center sm:justify-between md:mx-10 md:mt-6">
+        <div className="flex items-start gap-2">
+          <FileText className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+          <span>
+            <strong>Boleto de renovação em aberto.</strong> Seu plano {label.plan} segue ativo
+            {until ? ` até ${until}` : ""}. Pague o boleto para não interromper seus funis.
+          </span>
+        </div>
+        {status.invoiceUrl ? (
+          <Button asChild size="sm" className="ck-btn shrink-0 font-semibold">
+            <a href={status.invoiceUrl} target="_blank" rel="noopener noreferrer">
+              Pagar boleto
+            </a>
+          </Button>
+        ) : null}
+      </div>
+    );
+  }
 
   return (
     <>

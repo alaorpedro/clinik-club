@@ -4,6 +4,7 @@ import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import type { PaymentsEnv } from "@/lib/payments-env";
 import { getPaymentsEnv } from "@/lib/payments-env.server";
+import { createStripeClient } from "@/lib/stripe.server";
 
 // Regra geral de "regularize sua assinatura" (decidida em 13/10/2026):
 // toda conta cujo plano (starter/pro/agency) está cancelado, com cobrança
@@ -27,7 +28,17 @@ export type RegularizationBilling = {
 export type RegularizationStatus =
   | { needed: false }
   | {
+      // Renovação de boleto em aberto, ainda dentro do período pago: o funil funciona,
+      // só mostramos o boleto que JÁ existe (nunca criar assinatura nova aqui).
       needed: true;
+      kind: "renewal";
+      priceId: string;
+      periodEnd: string | null;
+      invoiceUrl: string | null;
+    }
+  | {
+      needed: true;
+      kind: "lapsed";
       priceId: string;
       status: string;
       periodEnd: string | null;
@@ -100,6 +111,37 @@ export const getRegularizationStatus = createServerFn({ method: "GET" })
     if (plans.length === 0) return { needed: false };
     if (plans.some((row) => HEALTHY_STATUSES.has(row.status ?? ""))) return { needed: false };
 
+    const latest = plans[0];
+    if (
+      latest?.price_id &&
+      latest.status === "past_due" &&
+      latest.current_period_end &&
+      new Date(latest.current_period_end) > new Date()
+    ) {
+      let invoiceUrl: string | null = null;
+      try {
+        if (latest.stripe_subscription_id) {
+          const stripe = createStripeClient(env);
+          const sub: any = await stripe.subscriptions.retrieve(latest.stripe_subscription_id, {
+            expand: ["latest_invoice"],
+          });
+          const inv = sub.latest_invoice;
+          if (inv && typeof inv === "object" && inv.status === "open") {
+            invoiceUrl = inv.hosted_invoice_url ?? null;
+          }
+        }
+      } catch {
+        // sem o link, o aviso ainda aparece (o boleto também vai por e-mail)
+      }
+      return {
+        needed: true,
+        kind: "renewal",
+        priceId: latest.price_id,
+        periodEnd: latest.current_period_end,
+        invoiceUrl,
+      };
+    }
+
     const lapsed = plans.find((row) => LAPSED_STATUSES.has(row.status ?? ""));
     if (!lapsed?.price_id) return { needed: false };
 
@@ -112,6 +154,7 @@ export const getRegularizationStatus = createServerFn({ method: "GET" })
 
     return {
       needed: true,
+      kind: "lapsed",
       priceId: lapsed.price_id,
       status: lapsed.status ?? "canceled",
       periodEnd: lapsed.current_period_end,

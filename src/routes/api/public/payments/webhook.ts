@@ -1,5 +1,8 @@
+import * as React from "react";
+import { render } from "react-email";
 import { createFileRoute } from "@tanstack/react-router";
 import { createClient } from "@supabase/supabase-js";
+import { BoletoRenewalEmail } from "@/lib/email-templates/boleto-renewal";
 import { createStripeClient, type StripeEnv, verifyWebhook } from "@/lib/stripe.server";
 import { provisionWhatsappAlert } from "@/lib/whatsapp-alerts.functions";
 
@@ -50,19 +53,144 @@ async function getCustomerEmail(subscription: any, env: StripeEnv): Promise<stri
   return null;
 }
 
+// Só a PRIMEIRA fatura de uma assinatura de boleto segura o acesso: enquanto o boleto
+// inicial não compensa, a conta fica "incomplete". Na RENOVAÇÃO (billing_reason
+// subscription_cycle) a fatura nova nasce em aberto por definição — tratar isso como
+// "não pago" zerava o período e bloqueava o funil de quem estava em dia (Oral Sin Betim,
+// 14/11/2026). Na renovação vale o status do próprio Stripe: past_due com período até o
+// fim do ciclo = carência, e o funil segue funcionando (isActiveSubscription).
+function boletoGateAllows(invoice: { status?: string | null; paid?: boolean; billing_reason?: string | null } | null): boolean {
+  if (!invoice) return false;
+  if (invoice.billing_reason && invoice.billing_reason !== "subscription_create") return true;
+  return invoice.status === "paid" || invoice.paid === true;
+}
+
 async function isBoletoInitialInvoicePaid(subscription: any, env: StripeEnv): Promise<boolean> {
   if (subscription.metadata?.paymentMethod !== "boleto") return true;
   const invoiceRef = subscription.latest_invoice;
   if (!invoiceRef) return false;
-  if (typeof invoiceRef === "object") return invoiceRef.status === "paid" || (invoiceRef as any).paid === true;
+  if (typeof invoiceRef === "object" && invoiceRef.billing_reason) return boletoGateAllows(invoiceRef);
   try {
     const stripe = createStripeClient(env);
-    const invoice = await stripe.invoices.retrieve(invoiceRef);
-    return invoice.status === "paid" || (invoice as any).paid === true;
+    const id = typeof invoiceRef === "object" ? invoiceRef.id : invoiceRef;
+    const invoice = await stripe.invoices.retrieve(id);
+    return boletoGateAllows(invoice as any);
   } catch (error) {
     console.warn("[webhook] boleto invoice lookup failed", error);
     return false;
   }
+}
+
+const PLAN_NAMES: Record<string, string> = { starter: "Starter", pro: "Pro", agency: "Agency" };
+const EMAIL_SITE_NAME = "Clinik.Club";
+const EMAIL_SENDER_DOMAIN = "mail.clinik.club";
+
+function formatBRL(cents: number): string {
+  return (cents / 100).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+}
+
+function formatDueDate(unixSeconds: number | null | undefined): string | null {
+  if (!unixSeconds) return null;
+  return new Date(unixSeconds * 1000).toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" });
+}
+
+// O Stripe gera o boleto de renovação sozinho, mas não manda pra ninguém (o endpoint
+// do webhook nem recebe invoice.payment_action_required). Quando a assinatura de boleto
+// vira past_due por causa da fatura do novo ciclo, mandamos o boleto por e-mail — uma
+// vez por fatura (message_id fixo por fatura no email_send_log).
+async function sendBoletoRenewalEmail(subscription: any, env: StripeEnv, priceId: string | undefined) {
+  if (subscription.metadata?.paymentMethod !== "boleto") return;
+  if (subscription.status !== "past_due") return;
+  const invoiceRef = subscription.latest_invoice;
+  const invoiceId = typeof invoiceRef === "object" ? invoiceRef?.id : invoiceRef;
+  if (!invoiceId) return;
+
+  const stripe = createStripeClient(env);
+  const invoice: any = await stripe.invoices.retrieve(invoiceId);
+  if (invoice.billing_reason !== "subscription_cycle" || invoice.status !== "open") return;
+  if (!invoice.hosted_invoice_url) return;
+  const to: string | null = invoice.customer_email ?? (await getCustomerEmail(subscription, env));
+  if (!to) return;
+
+  const supabase = getSupabase();
+  const messageId = `boleto-renewal-${invoice.id}`;
+  const { data: already, error: logErr } = await supabase
+    .from("email_send_log")
+    .select("id")
+    .eq("message_id", messageId)
+    .limit(1);
+  requireOk(logErr, "email_send_log.select(boleto)");
+  if (already && already.length > 0) return;
+
+  // Linha digitável e vencimento vêm do PaymentIntent da fatura (se o boleto já saiu).
+  let boletoNumber: string | null = null;
+  let expiresAt: number | null = null;
+  try {
+    const payments: any = await (stripe as any).invoicePayments.list({
+      invoice: invoice.id,
+      expand: ["data.payment.payment_intent"],
+    });
+    for (const p of payments?.data ?? []) {
+      const details = p?.payment?.payment_intent?.next_action?.boleto_display_details;
+      if (details) {
+        boletoNumber = details.number ?? null;
+        expiresAt = details.expires_at ?? null;
+        break;
+      }
+    }
+  } catch (error) {
+    console.warn("[webhook] boleto details lookup failed", error);
+  }
+
+  const planName = PLAN_NAMES[PLAN_MAP[priceId ?? ""] ?? ""] ?? "atual";
+  const element = React.createElement(BoletoRenewalEmail, {
+    siteName: EMAIL_SITE_NAME,
+    customerName: invoice.customer_name ?? null,
+    planName,
+    amount: formatBRL(invoice.amount_due ?? 0),
+    dueDate: formatDueDate(expiresAt),
+    invoiceUrl: invoice.hosted_invoice_url,
+    boletoNumber,
+  });
+  const html = await render(element);
+  const text = await render(element, { plainText: true });
+
+  const { error: pendingErr } = await supabase.from("email_send_log").insert({
+    message_id: messageId,
+    template_name: "boleto_renewal",
+    recipient_email: to,
+    status: "pending",
+    metadata: { invoice_id: invoice.id, subscription_id: subscription.id },
+  });
+  requireOk(pendingErr, "email_send_log.insert(boleto)");
+
+  const { error: enqueueErr } = await supabase.rpc("enqueue_email", {
+    queue_name: "transactional_emails",
+    payload: {
+      message_id: messageId,
+      to,
+      from: `${EMAIL_SITE_NAME} <noreply@${EMAIL_SENDER_DOMAIN}>`,
+      sender_domain: EMAIL_SENDER_DOMAIN,
+      subject: `Boleto da renovação do seu plano ${planName} — ${EMAIL_SITE_NAME}`,
+      html,
+      text,
+      purpose: "transactional",
+      label: "boleto_renewal",
+      idempotency_key: messageId,
+      queued_at: new Date().toISOString(),
+    },
+  });
+  if (enqueueErr) {
+    await supabase.from("email_send_log").insert({
+      message_id: messageId,
+      template_name: "boleto_renewal",
+      recipient_email: to,
+      status: "failed",
+      error_message: "Failed to enqueue email",
+    });
+    throw new Error(`enqueue_email(boleto): ${enqueueErr.message}`);
+  }
+  console.log("[webhook] boleto renewal email queued", invoice.id);
 }
 
 // Per-funnel WhatsApp alerts add-on is a distinct entity from the account-wide plan tiers
@@ -208,6 +336,13 @@ async function handleSubscriptionUpdated(subscription: any, env: StripeEnv) {
       subscription_status: invoicePaid ? subscription.status : "incomplete",
     }).eq("id", userId);
     requireOk(error, "profiles.update(updated)");
+  }
+
+  // Nunca derrubar o webhook por causa do e-mail: o acesso já foi gravado acima.
+  try {
+    await sendBoletoRenewalEmail(subscription, env, priceId);
+  } catch (error) {
+    console.error("[webhook] boleto renewal email failed", error);
   }
 }
 
